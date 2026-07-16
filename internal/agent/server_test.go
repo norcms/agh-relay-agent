@@ -88,6 +88,40 @@ func TestProductionControlAppliesRelayConfig(t *testing.T) {
 	if !strings.Contains(string(httpConfig), "listen 18080 default_server;") {
 		t.Fatalf("HTTP config missing: %s", httpConfig)
 	}
+	recent := proto.LogEntry{TS: 1, Client: "192.0.2.1", Port: 80, Host: "example.com", Status: "301"}
+	s.recordRelayEntry(recent)
+	tail, _ := proto.NewEnvelope("l", proto.TypeLogTail, proto.LogTail{Follow: true, Limit: 10})
+	if err = conn.WriteJSON(tail); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.ReadJSON(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Type != proto.TypeLogEntry {
+		t.Fatalf("unexpected log response: %+v", response)
+	}
+	var entry proto.LogEntry
+	if err = json.Unmarshal(response.Data, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if entry != recent {
+		t.Fatalf("unexpected log entry: %+v", entry)
+	}
+	stop, _ := proto.NewEnvelope("l2", proto.TypeLogTail, proto.LogTail{Follow: false})
+	if err = conn.WriteJSON(stop); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		s.logMu.Lock()
+		count := len(s.logSubscribers)
+		s.logMu.Unlock()
+		if count == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("log subscription was not stopped")
 }
 
 func TestLearnedSourceExpiry(t *testing.T) {
@@ -126,5 +160,38 @@ func TestReadStreamAndHTTPLogs(t *testing.T) {
 	}
 	if counter.Snapshot().SessionsTotal != 2 {
 		t.Fatal("logs were read twice")
+	}
+}
+
+func TestRelayLogTailOnlyPublishesWhileSubscribed(t *testing.T) {
+	s := &Server{
+		relay:          &nginx.RelayCounter{},
+		logSubscribers: map[chan proto.LogEntry]struct{}{},
+	}
+	first := proto.LogEntry{TS: 1, Client: "192.0.2.1", Port: 443, Host: "video.example", Status: "200"}
+	s.recordRelayEntry(first)
+
+	subscription, recent := s.subscribeLogs(10)
+	if len(recent) != 1 || recent[0] != first {
+		t.Fatalf("unexpected recent entries: %+v", recent)
+	}
+
+	second := proto.LogEntry{TS: 2, Client: "192.0.2.2", Port: 80, Host: "api.example", Status: "301"}
+	s.recordRelayEntry(second)
+	select {
+	case got := <-subscription:
+		if got != second {
+			t.Fatalf("unexpected tailed entry: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for tailed entry")
+	}
+
+	s.unsubscribeLogs(subscription)
+	s.recordRelayEntry(proto.LogEntry{TS: 3, Port: 443, Host: "after.example"})
+	select {
+	case got := <-subscription:
+		t.Fatalf("received entry after unsubscribe: %+v", got)
+	default:
 	}
 }

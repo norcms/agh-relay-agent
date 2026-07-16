@@ -195,13 +195,28 @@ type NginxStats struct {
 
 // RelayStats contains relay traffic metrics.
 type RelayStats struct {
+	SessionsTotal  uint64                    `json:"sessions_total"`
+	SessionsActive uint64                    `json:"sessions_active"`
+	BytesIn        uint64                    `json:"bytes_in"`
+	BytesOut       uint64                    `json:"bytes_out"`
+	DeniedIP       uint64                    `json:"denied_ip"`
+	DeniedSNI      uint64                    `json:"denied_sni"`
+	TopSNI         []TopSNI                  `json:"top_sni"`
+	Ports          map[string]RelayPortStats `json:"ports,omitempty"`
+}
+
+// RelayPortStats contains cumulative metrics for one relay listener.  The map
+// key in [RelayStats.Ports] is the decimal listener port, for example "443"
+// or "80".  Keeping this field optional preserves compatibility with v1.0
+// peers that only report aggregate relay counters.
+type RelayPortStats struct {
 	SessionsTotal  uint64   `json:"sessions_total"`
 	SessionsActive uint64   `json:"sessions_active"`
 	BytesIn        uint64   `json:"bytes_in"`
 	BytesOut       uint64   `json:"bytes_out"`
 	DeniedIP       uint64   `json:"denied_ip"`
-	DeniedSNI      uint64   `json:"denied_sni"`
-	TopSNI         []TopSNI `json:"top_sni"`
+	DeniedHost     uint64   `json:"denied_host"`
+	TopHosts       []TopSNI `json:"top_hosts"`
 }
 
 // TopSNI is one aggregate destination entry.

@@ -123,6 +123,16 @@ type RelayCounter struct {
 	deniedIP  uint64
 	deniedSNI uint64
 	byHost    map[string]proto.TopSNI
+	ports     map[uint16]*portCounter
+}
+
+type portCounter struct {
+	total      uint64
+	bytesIn    uint64
+	bytesOut   uint64
+	deniedIP   uint64
+	deniedHost uint64
+	byHost     map[string]proto.TopSNI
 }
 
 // Add records a parsed session.
@@ -132,16 +142,32 @@ func (c *RelayCounter) Add(entry proto.LogEntry) {
 	if c.byHost == nil {
 		c.byHost = map[string]proto.TopSNI{}
 	}
+	if c.ports == nil {
+		c.ports = map[uint16]*portCounter{}
+	}
+	port := c.ports[entry.Port]
+	if port == nil {
+		port = &portCounter{byHost: map[string]proto.TopSNI{}}
+		c.ports[entry.Port] = port
+	}
 	c.total++
 	c.bytesIn += entry.BytesIn
 	c.bytesOut += entry.BytesOut
+	port.total++
+	port.bytesIn += entry.BytesIn
+	port.bytesOut += entry.BytesOut
 	if entry.Status == "denied_ip" {
 		c.deniedIP++
+		port.deniedIP++
 	}
 	if entry.Status == "denied_sni" {
 		c.deniedSNI++
 	}
 	if strings.HasPrefix(entry.Status, "denied_") {
+		if entry.Status != "denied_ip" {
+			port.deniedHost++
+		}
+
 		return
 	}
 	item := c.byHost[entry.Host]
@@ -149,14 +175,43 @@ func (c *RelayCounter) Add(entry proto.LogEntry) {
 	item.Sessions++
 	item.Bytes += entry.BytesIn + entry.BytesOut
 	c.byHost[entry.Host] = item
+	portItem := port.byHost[entry.Host]
+	portItem.Name = entry.Host
+	portItem.Sessions++
+	portItem.Bytes += entry.BytesIn + entry.BytesOut
+	port.byHost[entry.Host] = portItem
 }
 
 // Snapshot returns cumulative relay metrics with the ten busiest SNIs.
 func (c *RelayCounter) Snapshot() proto.RelayStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	top := make([]proto.TopSNI, 0, len(c.byHost))
-	for _, item := range c.byHost {
+	ports := make(map[string]proto.RelayPortStats, len(c.ports))
+	for port, counters := range c.ports {
+		ports[strconv.FormatUint(uint64(port), 10)] = proto.RelayPortStats{
+			SessionsTotal: counters.total,
+			BytesIn:       counters.bytesIn,
+			BytesOut:      counters.bytesOut,
+			DeniedIP:      counters.deniedIP,
+			DeniedHost:    counters.deniedHost,
+			TopHosts:      busiestHosts(counters.byHost),
+		}
+	}
+
+	return proto.RelayStats{
+		SessionsTotal: c.total,
+		BytesIn:       c.bytesIn,
+		BytesOut:      c.bytesOut,
+		DeniedIP:      c.deniedIP,
+		DeniedSNI:     c.deniedSNI,
+		TopSNI:        busiestHosts(c.byHost),
+		Ports:         ports,
+	}
+}
+
+func busiestHosts(byHost map[string]proto.TopSNI) (top []proto.TopSNI) {
+	top = make([]proto.TopSNI, 0, len(byHost))
+	for _, item := range byHost {
 		top = append(top, item)
 	}
 	sort.Slice(top, func(i, j int) bool {
@@ -170,5 +225,5 @@ func (c *RelayCounter) Snapshot() proto.RelayStats {
 		top = top[:10]
 	}
 
-	return proto.RelayStats{SessionsTotal: c.total, BytesIn: c.bytesIn, BytesOut: c.bytesOut, DeniedIP: c.deniedIP, DeniedSNI: c.deniedSNI, TopSNI: top}
+	return top
 }

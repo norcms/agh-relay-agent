@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['proto/v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  proto:
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: proto/go.mod
+      - name: Verify zero external dependencies
+        working-directory: proto
+        run: test "$(go list -m all | wc -l)" -eq 1
+      - name: Test protocol module
+        working-directory: proto
+        run: go test -race ./...
+      - name: Vet protocol module
+        working-directory: proto
+        run: go vet ./...
+
+  mock-node:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: |
+            go.sum
+            proto/go.mod
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Test
+        run: go test -race ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build static Linux binaries
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/mock-node-amd64 ./cmd/mock-node
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/mock-node-arm64 ./cmd/mock-node

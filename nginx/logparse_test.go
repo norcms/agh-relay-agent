@@ -41,3 +41,33 @@ func TestParseStreamLogClassifiesDeniedSNI(t *testing.T) {
 		t.Fatal("denied SNI not counted")
 	}
 }
+
+func TestParseHTTPLogAndDeniedHostPrivacy(t *testing.T) {
+	entry, err := ParseHTTPLog("203.0.113.9|2026-07-16T12:34:56+00:00|301|512|0.025|Example.COM|93.184.216.34:80", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.Host != "example.com" || entry.Port != 80 || entry.BytesOut != 512 || entry.BytesIn != 0 || entry.DurationMS != 25 || entry.Status != "301" {
+		t.Fatalf("unexpected HTTP entry: %+v", entry)
+	}
+	denied, err := ParseHTTPLog("203.0.113.9|2026-07-16T12:34:57+00:00|444|0|0.001|evil.example|-", 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if denied.Status != "denied_host" {
+		t.Fatalf("status=%q", denied.Status)
+	}
+	counter := &RelayCounter{}
+	counter.Add(entry)
+	counter.Add(denied)
+	snapshot := counter.Snapshot()
+	if snapshot.SessionsTotal != 2 || len(snapshot.TopSNI) != 1 || snapshot.TopSNI[0].Name != "example.com" {
+		t.Fatalf("denied Host polluted metrics: %+v", snapshot)
+	}
+}
+
+func TestParseHTTPLogHasNoURIField(t *testing.T) {
+	if _, err := ParseHTTPLog("client|2026-07-16T12:34:56+00:00|200|1|0.1|example.com|origin|/secret?token=x", 80); err == nil {
+		t.Fatal("parser accepted a URI-bearing log format")
+	}
+}

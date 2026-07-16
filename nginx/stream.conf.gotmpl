@@ -26,8 +26,7 @@ limit_conn_zone $binary_remote_addr zone=agh_perip:10m;
 
 server {
     listen {{ .HTTPSPort }};
-{{ if .HasIPv6 -}}
-    listen [::]:{{ .HTTPSPort }};
+{{ if .HasIPv6 }}    listen [::]:{{ .HTTPSPort }};
 {{ end }}
     ssl_preread on;
 

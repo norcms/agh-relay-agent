@@ -128,7 +128,11 @@ func Run(ctx context.Context, in Inputs) proto.SelfcheckResult {
 				add("dns_loop", StatusOK, "relay target does not resolve to a local IP")
 			}
 		}
-		for _, port := range []uint16{c.Listen.HTTPSPort} {
+		ports := []uint16{c.Listen.HTTPSPort}
+		if c.Listen.HTTPPort != 0 && c.Listen.HTTPPort != c.Listen.HTTPSPort {
+			ports = append(ports, c.Listen.HTTPPort)
+		}
+		for _, port := range ports {
 			if port == 0 {
 				continue
 			}
@@ -142,6 +146,22 @@ func Run(ctx context.Context, in Inputs) proto.SelfcheckResult {
 				} else {
 					add(fmt.Sprintf("tcp_%d", port), StatusCritical, "port is occupied and nginx ownership was not confirmed")
 				}
+			}
+		}
+		if c.Listen.HTTPPort != 0 {
+			portText := regexp.QuoteMeta(fmt.Sprint(c.Listen.HTTPPort))
+			listenPattern := regexp.MustCompile(`(?m)^\s*listen\s+(?:\[[^]]+\]:|[^;\s]*:)?` + portText + `\s+[^;]*default_server[^;]*;`)
+			matches := listenPattern.FindAll(effectiveConfig, -1)
+			expected := 1
+			if strings.Contains(string(effectiveConfig), fmt.Sprintf("listen [::]:%d default_server;", c.Listen.HTTPPort)) {
+				expected = 2
+			}
+			if len(matches) == 0 {
+				add("http_default_server", StatusWarning, "HTTP relay default_server is not active yet")
+			} else if len(matches) > expected {
+				add("http_default_server", StatusWarning, "another HTTP default_server may intercept relay traffic")
+			} else {
+				add("http_default_server", StatusOK, "HTTP relay owns the expected default_server listeners")
 			}
 		}
 		if len(c.DomainAllowlist) > 0 {

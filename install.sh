@@ -78,7 +78,7 @@ cat > /etc/nginx/agh-relay/stream.conf <<'EOF'
 # Replaced transactionally after the first platform apply.
 map $ssl_preread_server_name $agh_relay_module_check { default ""; }
 EOF
-printf '%s\n' '# HTTP relay disabled until M5b.' > /etc/nginx/agh-relay/http.conf
+printf '%s\n' '# HTTP relay disabled until the platform enables it.' > /etc/nginx/agh-relay/http.conf
 
 CONF_PATH=$(echo "$NGINX_V" | sed -n 's/.*--conf-path=\([^ ]*\).*/\1/p')
 [ -n "$CONF_PATH" ] || CONF_PATH=/etc/nginx/nginx.conf

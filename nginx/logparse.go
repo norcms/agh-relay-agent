@@ -58,11 +58,51 @@ func ParseStreamLog(line string, port uint16) (entry proto.LogEntry, err error) 
 
 // ParseStreamLogs parses newline-delimited stream access logs.
 func ParseStreamLogs(r io.Reader, port uint16, handle func(proto.LogEntry)) error {
+	return parseLogs(r, port, ParseStreamLog, handle)
+}
+
+// ParseHTTPLog parses one privacy-limited HTTP access-log line.  The format
+// contains no URI, query string, headers, cookies, or body data.
+func ParseHTTPLog(line string, port uint16) (entry proto.LogEntry, err error) {
+	fields := strings.Split(strings.TrimSpace(line), "|")
+	if len(fields) != 7 {
+		return entry, fmt.Errorf("http log: expected 7 fields, got %d", len(fields))
+	}
+	ts, err := time.Parse(time.RFC3339, fields[1])
+	if err != nil {
+		return entry, fmt.Errorf("http log timestamp: %w", err)
+	}
+	bytesOut, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
+		return entry, fmt.Errorf("http log bytes sent: %w", err)
+	}
+	duration, err := strconv.ParseFloat(fields[4], 64)
+	if err != nil || duration < 0 {
+		return entry, fmt.Errorf("http log duration %q is invalid", fields[4])
+	}
+	entry = proto.LogEntry{TS: ts.Unix(), Client: fields[0], Port: port, Host: strings.ToLower(fields[5]), BytesOut: bytesOut, DurationMS: uint64(duration * 1000), Status: fields[2]}
+	if fields[2] == "403" {
+		entry.Status = "denied_ip"
+	} else if fields[2] == "444" || entry.Host == "" {
+		entry.Status = "denied_host"
+	}
+
+	return entry, nil
+}
+
+// ParseHTTPLogs parses newline-delimited HTTP relay logs.
+func ParseHTTPLogs(r io.Reader, port uint16, handle func(proto.LogEntry)) error {
+	return parseLogs(r, port, ParseHTTPLog, handle)
+}
+
+type lineParser func(string, uint16) (proto.LogEntry, error)
+
+func parseLogs(r io.Reader, port uint16, parse lineParser, handle func(proto.LogEntry)) error {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	var parseErrors []error
 	for scanner.Scan() {
-		entry, err := ParseStreamLog(scanner.Text(), port)
+		entry, err := parse(scanner.Text(), port)
 		if err != nil {
 			parseErrors = append(parseErrors, err)
 			continue
@@ -100,6 +140,9 @@ func (c *RelayCounter) Add(entry proto.LogEntry) {
 	}
 	if entry.Status == "denied_sni" {
 		c.deniedSNI++
+	}
+	if strings.HasPrefix(entry.Status, "denied_") {
+		return
 	}
 	item := c.byHost[entry.Host]
 	item.Name = entry.Host

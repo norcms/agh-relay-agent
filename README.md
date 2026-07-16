@@ -3,53 +3,93 @@
 Node-side relay agent for the Traffic Redirection Platform in the
 [`norcms/AdGuardHome`](https://github.com/norcms/AdGuardHome) fork.
 
-This repository is at milestone M4a.  It currently contains:
+M5a provides a production WSS control server and the TCP `:443` SNI relay.  It
+renders privacy-limited nginx stream configuration, validates and reloads it
+transactionally, rolls both managed includes back after failures, collects
+Linux system/relay metrics, and runs fail-closed safety checks.  HTTP `:80`
+relay remains disabled until M5b.
 
-- the separately versioned, standard-library-only `proto` Go module; and
-- `cmd/mock-node`, a WSS test server for the future AdGuard Home control
-  client.
+## Critical DNS-loop warning
 
-`mock-node` is **not a production relay agent**.  It never reads or changes
-nginx configuration and relays no user traffic.  Production nginx integration,
-self-checks, packaging, and installation are later milestones.
+**Never point the node's relay resolver at the AdGuard Home instance.**  AGH
+can answer with this node's own address and create an infinite nginx proxy
+loop.  M5a rejects such a configuration before apply and disables an active
+relay if the hourly check detects it.  See [docs/DNS-LOOP.md](docs/DNS-LOOP.md).
 
-## Protocol module
+## Install
 
-The nested module is published independently:
-
-```sh
-go get github.com/norcms/agh-relay-agent/proto@v1.0.0
-```
-
-It has zero external dependencies so AdGuard Home can import the shared wire
-types without inheriting the agent dependency graph.  The repository `go.work`
-uses the local nested module during development.
-
-## Run mock-node
-
-Use a disposable node token; the mock requires bearer authentication but never
-logs the token:
+Download and verify the installer itself; do not use `curl | sh`:
 
 ```sh
-go run ./cmd/mock-node --token 'aghrd_test-only'
+curl -fsSLO https://github.com/norcms/agh-relay-agent/releases/latest/download/install.sh
+curl -fsSLO https://github.com/norcms/agh-relay-agent/releases/latest/download/SHA256SUMS
+grep '  install.sh$' SHA256SUMS | sha256sum -c -
+sudo sh install.sh --token 'aghrd_...' --listen '127.0.0.1:8443'
 ```
 
-The server listens on `wss://127.0.0.1:18443/control`, creates a short-lived
-self-signed development certificate, prints its SHA-256 fingerprint, answers
-`hello` and `ping`, and emits fake `stats.push` messages every ten seconds.
+The installer independently verifies the binary and packaging assets, checks
+nginx stream/SSL-preread support, backs up `nginx.conf`, installs stream and
+HTTP-context includes, adds IPv4/IPv6 UDP 443 `REJECT` rules for fast QUIC
+fallback, runs `nginx -t` and `--selfcheck`, then enables systemd.  Existing
+custom `stream{}` or `http{}` layouts may require the printed manual include.
 
-Useful flags:
+Root is the default.  `--user USER` configures the systemd unit and a narrowly
+scoped sudoers snippet for nginx test/reload commands; the user must already
+exist.
 
-```text
---listen 127.0.0.1:18443
---stats-interval 10s
---version
+## Local configuration
+
+`/etc/agh-relay-agent/agent.yaml` has exactly four local settings:
+
+```yaml
+token: "aghrd_..."
+listen: "127.0.0.1:8443"
+nginx:
+  include_dir: /etc/nginx/agh-relay
+  reload_cmd: ["nginx", "-s", "reload"]
+  test_cmd: ["nginx", "-t"]
 ```
 
-## Checks
+All listener policy, resolvers, allowlists, domains, timeouts, and limits come
+from the platform.  The bearer token is compared in constant time and is never
+printed; `--print-config` redacts it.  The persistent self-signed control
+certificate under `/etc/agh-relay-agent` provides a stable SHA-256 identity for
+platform TOFU pinning.
+
+Useful diagnostics:
+
+```sh
+agh-relay-agent --version
+agh-relay-agent --selfcheck
+agh-relay-agent --print-config
+```
+
+## Transaction guarantees
+
+Each generation validates the complete `stream.conf` plus the M5a-disabled
+`http.conf` placeholder.  Validation failure triggers no reload and leaves both
+old files in place.  After a successful reload, the agent waits two seconds,
+runs `nginx -t` again, verifies the nginx master process, and rolls both files
+back plus reloads the previous configuration if the postcheck fails.
+
+The stream template has two independent relay controls: source-IP allow/deny
+and an SNI allowlist whose default routes to a local blackhole.  An empty source
+allowlist is rejected unless the authenticated control source was learned.
+The platform cannot send more than 500 domains.  Stream logs contain only
+client, timestamp, protocol/status, byte counts, duration, SNI, and upstream;
+nginx cannot see URLs or payloads on this TLS passthrough.
+
+## Development
+
+The nested standard-library-only `proto` module remains independently
+versioned at `github.com/norcms/agh-relay-agent/proto`.  `cmd/mock-node` remains
+available for AdGuard Home control-client integration tests and never touches
+nginx.
 
 ```sh
 go test -race ./...
 go vet ./...
 (cd proto && go test -race ./... && go vet ./...)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./cmd/agh-relay-agent
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./cmd/agh-relay-agent
 ```

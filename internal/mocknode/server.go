@@ -183,7 +183,7 @@ func (s *Server) handleRequest(conn *websocket.Conn, request proto.Envelope) (er
 		return conn.WriteJSON(proto.NewError(request.ID, proto.TypePong, err))
 	}
 
-	return writeData(conn, request.ID, proto.TypePong, proto.Pong{TS: ping.TS})
+	return writeData(conn, request.ID, proto.TypePong, proto.Pong(ping))
 }
 
 // fakeStats returns deterministic-looking fake metrics for integration tests.

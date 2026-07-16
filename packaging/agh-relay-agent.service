@@ -1,0 +1,25 @@
+[Unit]
+Description=AdGuard Home Relay Agent
+Documentation=https://github.com/norcms/agh-relay-agent
+After=network-online.target nginx.service agh-relay-agent-firewall.service
+Wants=network-online.target
+Requires=agh-relay-agent-firewall.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/agh-relay-agent --config /etc/agh-relay-agent/agent.yaml
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/etc/agh-relay-agent /etc/nginx/agh-relay /var/log/nginx
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

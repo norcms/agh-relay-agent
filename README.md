@@ -3,11 +3,11 @@
 Node-side relay agent for the Traffic Redirection Platform in the
 [`norcms/AdGuardHome`](https://github.com/norcms/AdGuardHome) fork.
 
-M5a provides a production WSS control server and the TCP `:443` SNI relay.  It
-renders privacy-limited nginx stream configuration, validates and reloads it
+M5b provides a production WSS control server, TCP `:443` SNI passthrough, and
+optional plaintext `:80` Host-based relay.  It renders privacy-limited nginx
+configuration, validates and reloads it
 transactionally, rolls both managed includes back after failures, collects
-Linux system/relay metrics, and runs fail-closed safety checks.  HTTP `:80`
-relay remains disabled until M5b.
+Linux system/relay metrics, and runs fail-closed safety checks.
 
 ## Critical DNS-loop warning
 
@@ -32,6 +32,7 @@ nginx stream/SSL-preread support, backs up `nginx.conf`, installs stream and
 HTTP-context includes, adds IPv4/IPv6 UDP 443 `REJECT` rules for fast QUIC
 fallback, runs `nginx -t` and `--selfcheck`, then enables systemd.  Existing
 custom `stream{}` or `http{}` layouts may require the printed manual include.
+HTTP remains disabled until the platform sends a non-zero HTTP listener port.
 
 Root is the default.  `--user USER` configures the systemd unit and a narrowly
 scoped sudoers snippet for nginx test/reload commands; the user must already
@@ -66,9 +67,9 @@ agh-relay-agent --print-config
 
 ## Transaction guarantees
 
-Each generation validates the complete `stream.conf` plus the M5a-disabled
-`http.conf` placeholder.  Validation failure triggers no reload and leaves both
-old files in place.  After a successful reload, the agent waits two seconds,
+Each generation validates the complete `stream.conf` and `http.conf` pair.
+Validation failure triggers no reload and leaves both old files in place.
+After a successful reload, the agent waits two seconds,
 runs `nginx -t` again, verifies the nginx master process, and rolls both files
 back plus reloads the previous configuration if the postcheck fails.
 
@@ -78,6 +79,12 @@ allowlist is rejected unless the authenticated control source was learned.
 The platform cannot send more than 500 domains.  Stream logs contain only
 client, timestamp, protocol/status, byte counts, duration, SNI, and upstream;
 nginx cannot see URLs or payloads on this TLS passthrough.
+
+The optional HTTP relay is materially different because nginx can see all
+plaintext request data.  It requires both source-IP and Host allowlists, rejects
+local-address Host values to prevent loops, disables request/response
+buffering, never logs the URI or query string, and does not add client-IP
+forwarding headers.  See [docs/HTTP-PRIVACY.md](docs/HTTP-PRIVACY.md).
 
 ## Development
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -48,12 +49,16 @@ type Server struct {
 	mu                                       sync.RWMutex
 	applied                                  *proto.ConfigApply
 	learned                                  netip.Addr
-	logOffset                                int64
-	logInfo                                  os.FileInfo
+	logCursors                               map[string]*logCursor
 	check                                    func(context.Context, *proto.ConfigApply, netip.Addr) proto.SelfcheckResult
 	clockSkew                                time.Duration
 	hasPlatformTime                          bool
 	learnedExpires                           time.Time
+}
+
+type logCursor struct {
+	offset int64
+	info   os.FileInfo
 }
 
 // RunBackground tails privacy-limited relay logs and performs the hourly
@@ -92,7 +97,32 @@ func (s *Server) RunBackground(ctx context.Context) {
 }
 
 func (s *Server) readNewLogs() error {
-	path := filepath.Join(s.includeDir, "stream-access.log")
+	s.mu.RLock()
+	httpsPort := uint16(443)
+	httpPort := uint16(0)
+	if s.applied != nil {
+		httpsPort = s.applied.Listen.HTTPSPort
+		httpPort = s.applied.Listen.HTTPPort
+	}
+	s.mu.RUnlock()
+	streamErr := s.readLog(filepath.Join(s.includeDir, "stream-access.log"), httpsPort, nginx.ParseStreamLogs)
+	if errors.Is(streamErr, os.ErrNotExist) {
+		streamErr = nil
+	}
+	var httpErr error
+	if httpPort != 0 {
+		httpErr = s.readLog(filepath.Join(s.includeDir, "http-access.log"), httpPort, nginx.ParseHTTPLogs)
+		if errors.Is(httpErr, os.ErrNotExist) {
+			httpErr = nil
+		}
+	}
+
+	return errors.Join(streamErr, httpErr)
+}
+
+type logParser func(io.Reader, uint16, func(proto.LogEntry)) error
+
+func (s *Server) readLog(path string, port uint16, parse logParser) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -102,15 +132,23 @@ func (s *Server) readNewLogs() error {
 	if err != nil {
 		return err
 	}
-	if s.logInfo == nil || !os.SameFile(s.logInfo, info) || info.Size() < s.logOffset {
-		s.logOffset = 0
+	if s.logCursors == nil {
+		s.logCursors = map[string]*logCursor{}
 	}
-	s.logInfo = info
-	if _, err = f.Seek(s.logOffset, 0); err != nil {
+	cursor := s.logCursors[path]
+	if cursor == nil {
+		cursor = &logCursor{}
+		s.logCursors[path] = cursor
+	}
+	if cursor.info == nil || !os.SameFile(cursor.info, info) || info.Size() < cursor.offset {
+		cursor.offset = 0
+	}
+	cursor.info = info
+	if _, err = f.Seek(cursor.offset, 0); err != nil {
 		return err
 	}
-	parseErr := nginx.ParseStreamLogs(f, 443, s.relay.Add)
-	s.logOffset, err = f.Seek(0, 1)
+	parseErr := parse(f, port, s.relay.Add)
+	cursor.offset, err = f.Seek(0, 1)
 
 	return errors.Join(parseErr, err)
 }
@@ -137,7 +175,7 @@ func New(c Config) (*Server, error) {
 		return nil, errors.New("token and positive stats interval are required")
 	}
 
-	s := &Server{logger: c.Logger, token: c.Token, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check}
+	s := &Server{logger: c.Logger, token: c.Token, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check, logCursors: map[string]*logCursor{}}
 	if s.check == nil {
 		s.check = s.defaultCheck
 	}
@@ -183,7 +221,7 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, source netip.A
 	if hello.ProtoVersion != proto.ProtoVersion {
 		return writeAndFail(conn, request, fmt.Sprintf("protocol version mismatch: agent=%d platform=%d", proto.ProtoVersion, hello.ProtoVersion))
 	}
-	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "stats", "selfcheck"}, ProtoVersion: proto.ProtoVersion}); err != nil {
+	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "nginx-http", "stats", "selfcheck"}, ProtoVersion: proto.ProtoVersion}); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Time{})

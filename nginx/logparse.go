@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/norcms/agh-relay-agent/proto"
 )
@@ -37,17 +38,21 @@ func ParseStreamLog(line string, port uint16) (entry proto.LogEntry, err error) 
 		return entry, fmt.Errorf("stream log duration %q is invalid", fields[6])
 	}
 
+	host, err := normalizeLogHost(fields[7])
+	if err != nil {
+		return entry, fmt.Errorf("stream log host: %w", err)
+	}
 	entry = proto.LogEntry{
 		TS:         ts.Unix(),
 		Client:     fields[0],
 		Port:       port,
-		Host:       strings.ToLower(fields[7]),
+		Host:       host,
 		BytesIn:    bytesIn,
 		BytesOut:   bytesOut,
 		DurationMS: uint64(duration * 1000),
 		Status:     fields[3],
 	}
-	if strings.HasPrefix(fields[8], "127.0.0.1:1") || entry.Host == "" {
+	if strings.HasPrefix(fields[8], "127.0.0.1:1") || strings.TrimSpace(fields[7]) == "" {
 		entry.Status = "denied_sni"
 	} else if fields[3] == "403" {
 		entry.Status = "denied_ip"
@@ -80,14 +85,30 @@ func ParseHTTPLog(line string, port uint16) (entry proto.LogEntry, err error) {
 	if err != nil || duration < 0 {
 		return entry, fmt.Errorf("http log duration %q is invalid", fields[4])
 	}
-	entry = proto.LogEntry{TS: ts.Unix(), Client: fields[0], Port: port, Host: strings.ToLower(fields[5]), BytesOut: bytesOut, DurationMS: uint64(duration * 1000), Status: fields[2]}
+	host, err := normalizeLogHost(fields[5])
+	if err != nil {
+		return entry, fmt.Errorf("http log host: %w", err)
+	}
+	entry = proto.LogEntry{TS: ts.Unix(), Client: fields[0], Port: port, Host: host, BytesOut: bytesOut, DurationMS: uint64(duration * 1000), Status: fields[2]}
 	if fields[2] == "403" {
 		entry.Status = "denied_ip"
-	} else if fields[2] == "444" || entry.Host == "" {
+	} else if fields[2] == "444" || strings.TrimSpace(fields[5]) == "" {
 		entry.Status = "denied_host"
 	}
 
 	return entry, nil
+}
+
+func normalizeLogHost(host string) (normalized string, err error) {
+	normalized = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if normalized == "" {
+		return "-", nil
+	} else if len(normalized) > 253 || strings.ContainsAny(normalized, "/?#@") ||
+		strings.ContainsFunc(normalized, unicode.IsControl) {
+		return "", errors.New("unsafe or empty host")
+	}
+
+	return normalized, nil
 }
 
 // ParseHTTPLogs parses newline-delimited HTTP relay logs.

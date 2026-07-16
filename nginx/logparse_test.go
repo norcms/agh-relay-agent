@@ -81,4 +81,7 @@ func TestParseHTTPLogHasNoURIField(t *testing.T) {
 	if _, err := ParseHTTPLog("client|2026-07-16T12:34:56+00:00|200|1|0.1|example.com|origin|/secret?token=x", 80); err == nil {
 		t.Fatal("parser accepted a URI-bearing log format")
 	}
+	if _, err := ParseHTTPLog("client|2026-07-16T12:34:56+00:00|200|1|0.1|example.com?token=secret|origin", 80); err == nil {
+		t.Fatal("parser accepted a query-like Host value")
+	}
 }

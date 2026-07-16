@@ -20,6 +20,10 @@ func TestParseStreamLogAndAggregate(t *testing.T) {
 	if stats.SessionsTotal != 1 || stats.BytesIn != 1024 || len(stats.TopSNI) != 1 {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
+	https := stats.Ports["443"]
+	if https.SessionsTotal != 1 || https.BytesIn != 1024 || len(https.TopHosts) != 1 {
+		t.Fatalf("unexpected HTTPS stats: %+v", https)
+	}
 }
 func TestParseStreamLogRejectsExtraFields(t *testing.T) {
 	if _, err := ParseStreamLog(strings.Repeat("x|", 9), 443); err == nil {
@@ -64,10 +68,20 @@ func TestParseHTTPLogAndDeniedHostPrivacy(t *testing.T) {
 	if snapshot.SessionsTotal != 2 || len(snapshot.TopSNI) != 1 || snapshot.TopSNI[0].Name != "example.com" {
 		t.Fatalf("denied Host polluted metrics: %+v", snapshot)
 	}
+	http := snapshot.Ports["80"]
+	if http.SessionsTotal != 2 || http.DeniedHost != 1 || len(http.TopHosts) != 1 {
+		t.Fatalf("unexpected HTTP stats: %+v", http)
+	}
+	if _, ok := snapshot.Ports["443"]; ok {
+		t.Fatal("HTTP sessions leaked into HTTPS stats")
+	}
 }
 
 func TestParseHTTPLogHasNoURIField(t *testing.T) {
 	if _, err := ParseHTTPLog("client|2026-07-16T12:34:56+00:00|200|1|0.1|example.com|origin|/secret?token=x", 80); err == nil {
 		t.Fatal("parser accepted a URI-bearing log format")
+	}
+	if _, err := ParseHTTPLog("client|2026-07-16T12:34:56+00:00|200|1|0.1|example.com?token=secret|origin", 80); err == nil {
+		t.Fatal("parser accepted a query-like Host value")
 	}
 }

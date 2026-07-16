@@ -26,7 +26,11 @@ import (
 	"github.com/norcms/agh-relay-agent/sysmetrics"
 )
 
-const maxMessageSize = 1024 * 1024
+const (
+	maxMessageSize = 1024 * 1024
+	maxRecentLogs  = 1000
+	maxTailLimit   = 500
+)
 
 type Config struct {
 	Logger         *slog.Logger
@@ -54,6 +58,9 @@ type Server struct {
 	clockSkew                                time.Duration
 	hasPlatformTime                          bool
 	learnedExpires                           time.Time
+	logMu                                    sync.Mutex
+	recentLogs                               []proto.LogEntry
+	logSubscribers                           map[chan proto.LogEntry]struct{}
 }
 
 type logCursor struct {
@@ -147,7 +154,7 @@ func (s *Server) readLog(path string, port uint16, parse logParser) error {
 	if _, err = f.Seek(cursor.offset, 0); err != nil {
 		return err
 	}
-	parseErr := parse(f, port, s.relay.Add)
+	parseErr := parse(f, port, s.recordRelayEntry)
 	cursor.offset, err = f.Seek(0, 1)
 
 	return errors.Join(parseErr, err)
@@ -175,7 +182,7 @@ func New(c Config) (*Server, error) {
 		return nil, errors.New("token and positive stats interval are required")
 	}
 
-	s := &Server{logger: c.Logger, token: c.Token, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check, logCursors: map[string]*logCursor{}}
+	s := &Server{logger: c.Logger, token: c.Token, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check, logCursors: map[string]*logCursor{}, logSubscribers: map[chan proto.LogEntry]struct{}{}}
 	if s.check == nil {
 		s.check = s.defaultCheck
 	}
@@ -221,7 +228,7 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, source netip.A
 	if hello.ProtoVersion != proto.ProtoVersion {
 		return writeAndFail(conn, request, fmt.Sprintf("protocol version mismatch: agent=%d platform=%d", proto.ProtoVersion, hello.ProtoVersion))
 	}
-	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "nginx-http", "stats", "selfcheck"}, ProtoVersion: proto.ProtoVersion}); err != nil {
+	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "nginx-http", "stats", "per-port-stats", "selfcheck", "log-tail"}, ProtoVersion: proto.ProtoVersion}); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -232,6 +239,9 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, source netip.A
 	go readLoop(readCtx, conn, incoming, readErr)
 	ticker := time.NewTicker(s.statsInterval)
 	defer ticker.Stop()
+	var logEntries <-chan proto.LogEntry
+	var logSubscription chan proto.LogEntry
+	defer func() { s.unsubscribeLogs(logSubscription) }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -239,14 +249,80 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, source netip.A
 		case err = <-readErr:
 			return err
 		case request = <-incoming:
-			err = s.handle(conn, request, source)
+			if request.Type == proto.TypeLogTail {
+				var tail proto.LogTail
+				err = proto.DecodeData(request, &tail)
+				if err == nil && tail.Follow && logSubscription == nil {
+					var recent []proto.LogEntry
+					logSubscription, recent = s.subscribeLogs(tail.Limit)
+					logEntries = logSubscription
+					for _, entry := range recent {
+						if err = writeData(conn, "", proto.TypeLogEntry, entry); err != nil {
+							break
+						}
+					}
+				} else if err == nil && !tail.Follow && logSubscription != nil {
+					s.unsubscribeLogs(logSubscription)
+					logSubscription = nil
+					logEntries = nil
+				}
+			} else {
+				err = s.handle(conn, request, source)
+			}
 		case now := <-ticker.C:
 			err = s.writeStats(conn, now)
+		case entry := <-logEntries:
+			err = writeData(conn, "", proto.TypeLogEntry, entry)
 		}
 		if err != nil {
 			return err
 		}
 	}
+}
+
+func (s *Server) recordRelayEntry(entry proto.LogEntry) {
+	s.relay.Add(entry)
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+
+	if len(s.recentLogs) == maxRecentLogs {
+		copy(s.recentLogs, s.recentLogs[1:])
+		s.recentLogs[len(s.recentLogs)-1] = entry
+	} else {
+		s.recentLogs = append(s.recentLogs, entry)
+	}
+	for subscriber := range s.logSubscribers {
+		select {
+		case subscriber <- entry:
+		default:
+		}
+	}
+}
+
+func (s *Server) subscribeLogs(limit int) (subscription chan proto.LogEntry, recent []proto.LogEntry) {
+	if limit <= 0 || limit > maxTailLimit {
+		limit = maxTailLimit
+	}
+
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+
+	start := max(0, len(s.recentLogs)-limit)
+	recent = append([]proto.LogEntry(nil), s.recentLogs[start:]...)
+	subscription = make(chan proto.LogEntry, 64)
+	s.logSubscribers[subscription] = struct{}{}
+
+	return subscription, recent
+}
+
+func (s *Server) unsubscribeLogs(subscription chan proto.LogEntry) {
+	if subscription == nil {
+		return
+	}
+
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	delete(s.logSubscribers, subscription)
 }
 func (s *Server) handle(conn *websocket.Conn, e proto.Envelope, source netip.Addr) error {
 	if e.V != proto.ProtoVersion {

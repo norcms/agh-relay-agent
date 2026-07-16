@@ -1,0 +1,13 @@
+/etc/nginx/agh-relay/*-access.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root adm
+    sharedscripts
+    postrotate
+        nginx -s reopen >/dev/null 2>&1 || true
+    endscript
+}

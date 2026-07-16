@@ -1,0 +1,11 @@
+[Unit]
+Description=AdGuard Home Relay UDP 443 Reject Rules
+Before=agh-relay-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/agh-relay-agent-firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -3,25 +3,38 @@ set -eu
 
 REPO="norcms/agh-relay-agent"
 TOKEN=""
+ENROLLMENT_TOKEN=""
+ENROLLMENT_EXPIRES=""
 LISTEN="127.0.0.1:8443"
 RUN_USER="root"
 
 usage() {
-    echo "usage: sh install.sh --token TOKEN [--listen IP:PORT] [--user USER]" >&2
+    echo "usage: sh install.sh (--token TOKEN | --enrollment-token TOKEN --enrollment-expires RFC3339) [--listen IP:PORT] [--user USER]" >&2
     exit 2
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --token) [ "$#" -ge 2 ] || usage; TOKEN=$2; shift 2 ;;
+        --enrollment-token) [ "$#" -ge 2 ] || usage; ENROLLMENT_TOKEN=$2; shift 2 ;;
+        --enrollment-expires) [ "$#" -ge 2 ] || usage; ENROLLMENT_EXPIRES=$2; shift 2 ;;
         --listen) [ "$#" -ge 2 ] || usage; LISTEN=$2; shift 2 ;;
         --user) [ "$#" -ge 2 ] || usage; RUN_USER=$2; shift 2 ;;
         *) usage ;;
     esac
 done
 
-[ -n "$TOKEN" ] || usage
-case "$TOKEN" in *[!A-Za-z0-9_-]*|'') echo "token contains invalid characters" >&2; exit 1;; esac
+[ -n "$TOKEN" ] && [ -n "$ENROLLMENT_TOKEN" ] && usage
+if [ -n "$TOKEN" ]; then
+    CREDENTIAL_YAML="current_token: \"$TOKEN\""
+elif [ -n "$ENROLLMENT_TOKEN" ] && [ -n "$ENROLLMENT_EXPIRES" ]; then
+    CREDENTIAL_YAML="enrollment_token: \"$ENROLLMENT_TOKEN\"
+enrollment_expires: \"$ENROLLMENT_EXPIRES\""
+else
+    usage
+fi
+case "${TOKEN}${ENROLLMENT_TOKEN}" in *[!A-Za-z0-9_-]*|'') echo "token contains invalid characters" >&2; exit 1;; esac
+case "$ENROLLMENT_EXPIRES" in *[!A-Za-z0-9:+TZ.-]*) echo "enrollment expiry contains invalid characters" >&2; exit 1;; esac
 case "$LISTEN" in *[!A-Za-z0-9.:[\]-]*|'') echo "listen address contains invalid characters" >&2; exit 1;; esac
 [ "$(id -u)" -eq 0 ] || { echo "install.sh must run as root" >&2; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "curl is required" >&2; exit 1; }
@@ -64,7 +77,7 @@ else
     RELOAD_CMD="[\"sudo\", \"$NGINX_BIN\", \"-s\", \"reload\"]"
 fi
 cat > /etc/agh-relay-agent/agent.yaml <<EOF
-token: "$TOKEN"
+$CREDENTIAL_YAML
 listen: "$LISTEN"
 nginx:
   include_dir: /etc/nginx/agh-relay

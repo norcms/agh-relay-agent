@@ -36,11 +36,12 @@ func main() {
 		return
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	c, err := agentconfig.Load(*configPath)
+	credentials, err := agentconfig.OpenStore(*configPath)
 	if err != nil {
 		logger.Error("loading config", "error", err)
 		os.Exit(1)
 	}
+	c := credentials.Config()
 	if *printConfig {
 		printCurrent(c)
 		return
@@ -70,7 +71,7 @@ func main() {
 		os.Exit(1)
 	}
 	nginxVersion, _ := selfcheck.ExecCommand(context.Background(), "nginx", "-v")
-	server, err := agent.New(agent.Config{Logger: logger, Token: c.Token, Version: version, NginxVersion: strings.TrimSpace(nginxVersion), Manager: manager, Metrics: sysmetrics.New(""), Relay: &nginx.RelayCounter{}, IncludeDir: c.Nginx.IncludeDir, StatsInterval: 10 * time.Second})
+	server, err := agent.New(agent.Config{Logger: logger, Credentials: credentials, Version: version, NginxVersion: strings.TrimSpace(nginxVersion), Manager: manager, Metrics: sysmetrics.New(""), Relay: &nginx.RelayCounter{}, IncludeDir: c.Nginx.IncludeDir, StatsInterval: 10 * time.Second})
 	if err != nil {
 		logger.Error("initializing agent", "error", err)
 		os.Exit(1)

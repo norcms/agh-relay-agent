@@ -147,7 +147,9 @@ type ConfigAck struct {
 
 // TokenRotate asks the node to persist a pending token.
 type TokenRotate struct {
-	Token string `json:"token"`
+	Token        string `json:"token"`
+	PendingSince int64  `json:"pending_since"`
+	GraceSeconds int64  `json:"grace_seconds"`
 }
 
 // TokenRotateAck reports whether a pending token was persisted.

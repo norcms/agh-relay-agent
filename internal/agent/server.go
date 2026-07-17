@@ -35,6 +35,7 @@ const (
 type Config struct {
 	Logger         *slog.Logger
 	Token, Version string
+	Credentials    CredentialStore
 	NginxVersion   string
 	Manager        *nginx.Manager
 	Metrics        *sysmetrics.Collector
@@ -43,24 +44,36 @@ type Config struct {
 	StatsInterval  time.Duration
 	Check          func(context.Context, *proto.ConfigApply, netip.Addr) proto.SelfcheckResult
 }
+
+// CredentialStore persists and validates the independently recoverable token
+// rotation state in agent.yaml.
+type CredentialStore interface {
+	Authenticate(token string, now time.Time) (ok, enrollment bool)
+	Rotate(token string, since time.Time, grace time.Duration) (err error)
+	Commit() (err error)
+	Rollback() (err error)
+	Expire(now time.Time) (err error)
+}
+
 type Server struct {
-	logger                                   *slog.Logger
-	token, version, nginxVersion, includeDir string
-	manager                                  *nginx.Manager
-	metrics                                  *sysmetrics.Collector
-	relay                                    *nginx.RelayCounter
-	statsInterval                            time.Duration
-	mu                                       sync.RWMutex
-	applied                                  *proto.ConfigApply
-	learned                                  netip.Addr
-	logCursors                               map[string]*logCursor
-	check                                    func(context.Context, *proto.ConfigApply, netip.Addr) proto.SelfcheckResult
-	clockSkew                                time.Duration
-	hasPlatformTime                          bool
-	learnedExpires                           time.Time
-	logMu                                    sync.Mutex
-	recentLogs                               []proto.LogEntry
-	logSubscribers                           map[chan proto.LogEntry]struct{}
+	logger                            *slog.Logger
+	version, nginxVersion, includeDir string
+	credentials                       CredentialStore
+	manager                           *nginx.Manager
+	metrics                           *sysmetrics.Collector
+	relay                             *nginx.RelayCounter
+	statsInterval                     time.Duration
+	mu                                sync.RWMutex
+	applied                           *proto.ConfigApply
+	learned                           netip.Addr
+	logCursors                        map[string]*logCursor
+	check                             func(context.Context, *proto.ConfigApply, netip.Addr) proto.SelfcheckResult
+	clockSkew                         time.Duration
+	hasPlatformTime                   bool
+	learnedExpires                    time.Time
+	logMu                             sync.Mutex
+	recentLogs                        []proto.LogEntry
+	logSubscribers                    map[chan proto.LogEntry]struct{}
 }
 
 type logCursor struct {
@@ -80,6 +93,9 @@ func (s *Server) RunBackground(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-logTicker.C:
+			if err := s.credentials.Expire(time.Now()); err != nil {
+				s.logger.Warn("expiring stale credentials", "error", err)
+			}
 			if s.learnedSourceExpired() {
 				s.logger.Warn("auto-allowed control source expired; disabling relay")
 				if err := s.manager.Disable(context.WithoutCancel(ctx), "auto-allowed control source expired"); err != nil {
@@ -178,11 +194,15 @@ func New(c Config) (*Server, error) {
 	if c.Logger == nil || c.Manager == nil || c.Metrics == nil || c.Relay == nil {
 		return nil, errors.New("logger, nginx manager, metrics collector, and relay counter are required")
 	}
-	if c.Token == "" || c.StatsInterval <= 0 {
-		return nil, errors.New("token and positive stats interval are required")
+	if c.Credentials == nil && c.Token == "" || c.StatsInterval <= 0 {
+		return nil, errors.New("credentials and positive stats interval are required")
+	}
+	credentials := c.Credentials
+	if credentials == nil {
+		credentials = &memoryCredentials{current: c.Token}
 	}
 
-	s := &Server{logger: c.Logger, token: c.Token, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check, logCursors: map[string]*logCursor{}, logSubscribers: map[chan proto.LogEntry]struct{}{}}
+	s := &Server{logger: c.Logger, credentials: credentials, version: c.Version, nginxVersion: c.NginxVersion, includeDir: c.IncludeDir, manager: c.Manager, metrics: c.Metrics, relay: c.Relay, statsInterval: c.StatsInterval, check: c.Check, logCursors: map[string]*logCursor{}, logSubscribers: map[chan proto.LogEntry]struct{}{}}
 	if s.check == nil {
 		s.check = s.defaultCheck
 	}
@@ -195,8 +215,13 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
-	want, got := []byte("Bearer "+s.token), []byte(r.Header.Get("Authorization"))
-	if len(want) != len(got) || subtle.ConstantTimeCompare(want, got) != 1 {
+	authorization := r.Header.Get("Authorization")
+	if !strings.HasPrefix(authorization, "Bearer ") {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	ok, _ := s.credentials.Authenticate(strings.TrimPrefix(authorization, "Bearer "), time.Now())
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -228,7 +253,7 @@ func (s *Server) serve(ctx context.Context, conn *websocket.Conn, source netip.A
 	if hello.ProtoVersion != proto.ProtoVersion {
 		return writeAndFail(conn, request, fmt.Sprintf("protocol version mismatch: agent=%d platform=%d", proto.ProtoVersion, hello.ProtoVersion))
 	}
-	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "nginx-http", "stats", "per-port-stats", "selfcheck", "log-tail"}, ProtoVersion: proto.ProtoVersion}); err != nil {
+	if err = writeData(conn, request.ID, proto.TypeHelloAck, proto.HelloAck{AgentVersion: s.version, NginxVersion: s.nginxVersion, OS: runtime.GOOS, Capabilities: []string{"nginx-stream", "nginx-http", "stats", "per-port-stats", "selfcheck", "log-tail", "token-rotation"}, ProtoVersion: proto.ProtoVersion}); err != nil {
 		return err
 	}
 	_ = conn.SetReadDeadline(time.Time{})
@@ -365,10 +390,86 @@ func (s *Server) handle(conn *websocket.Conn, e proto.Envelope, source netip.Add
 		return writeData(conn, e.ID, proto.TypeConfigAck, ack)
 	case proto.TypeSelfcheckRun:
 		return writeData(conn, e.ID, proto.TypeSelfcheckResult, s.runSelfcheck(context.Background()))
+	case proto.TypeTokenRotate:
+		var request proto.TokenRotate
+		if err := proto.DecodeData(e, &request); err != nil {
+			return writeData(conn, e.ID, proto.TypeTokenRotateAck, proto.TokenRotateAck{Reason: err.Error()})
+		}
+		since := time.Unix(request.PendingSince, 0)
+		grace := time.Duration(request.GraceSeconds) * time.Second
+		if request.PendingSince <= 0 || grace <= 0 {
+			return writeData(conn, e.ID, proto.TypeTokenRotateAck, proto.TokenRotateAck{Reason: "invalid rotation timing"})
+		}
+		err := s.credentials.Rotate(request.Token, since, grace)
+		if err != nil {
+			s.logger.Warn("token rotation persistence failed", "error", err)
+			return writeData(conn, e.ID, proto.TypeTokenRotateAck, proto.TokenRotateAck{Reason: err.Error()})
+		}
+		s.logger.Info("token rotation pending credential persisted")
+		return writeData(conn, e.ID, proto.TypeTokenRotateAck, proto.TokenRotateAck{OK: true})
+	case proto.TypeTokenCommit:
+		if err := s.credentials.Commit(); err != nil {
+			return conn.WriteJSON(proto.NewError(e.ID, proto.TypeTokenCommit, err))
+		}
+		s.logger.Info("token rotation committed")
+		return writeData(conn, e.ID, proto.TypeTokenCommit, proto.TokenCommit{})
+	case proto.TypeTokenRollback:
+		if err := s.credentials.Rollback(); err != nil {
+			return conn.WriteJSON(proto.NewError(e.ID, proto.TypeTokenRollback, err))
+		}
+		s.logger.Info("token rotation rolled back")
+		return writeData(conn, e.ID, proto.TypeTokenRollback, proto.TokenRollback{})
 	default:
 		return conn.WriteJSON(proto.NewError(e.ID, e.Type, errors.New("unknown message type")))
 	}
 }
+
+type memoryCredentials struct {
+	mu      sync.Mutex
+	current string
+	pending string
+}
+
+func (s *memoryCredentials) Authenticate(token string, _ time.Time) (ok, enrollment bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, want := range []string{s.current, s.pending} {
+		if want != "" && len(token) == len(want) && subtle.ConstantTimeCompare([]byte(token), []byte(want)) == 1 {
+			return true, false
+		}
+	}
+
+	return false, false
+}
+
+func (s *memoryCredentials) Rotate(token string, _ time.Time, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = token
+
+	return nil
+}
+
+func (s *memoryCredentials) Commit() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending != "" {
+		s.current, s.pending = s.pending, ""
+	}
+
+	return nil
+}
+
+func (s *memoryCredentials) Rollback() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = ""
+
+	return nil
+}
+
+func (*memoryCredentials) Expire(time.Time) error { return nil }
 
 func (s *Server) checkConfig(ctx context.Context, applied *proto.ConfigApply, learned netip.Addr) proto.SelfcheckResult {
 	return s.check(ctx, applied, learned)

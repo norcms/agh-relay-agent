@@ -3,7 +3,7 @@
 Node-side relay agent for the Traffic Redirection Platform in the
 [`norcms/AdGuardHome`](https://github.com/norcms/AdGuardHome) fork.
 
-M5b provides a production WSS control server, TCP `:443` SNI passthrough, and
+M9 provides a production WSS control server, safe token rotation, TCP `:443` SNI passthrough, and
 optional plaintext `:80` Host-based relay.  It renders privacy-limited nginx
 configuration, validates and reloads it
 transactionally, rolls both managed includes back after failures, collects
@@ -27,6 +27,16 @@ grep '  install.sh$' SHA256SUMS | sha256sum -c -
 sudo sh install.sh --token 'aghrd_...' --listen '127.0.0.1:8443'
 ```
 
+For a newly added platform node, use its one-time ten-minute enrollment
+credential instead:
+
+```sh
+sudo sh install.sh \
+  --enrollment-token 'aghrd_...' \
+  --enrollment-expires '2026-07-17T12:34:56Z' \
+  --listen '127.0.0.1:8443'
+```
+
 The installer independently verifies the binary and packaging assets, checks
 nginx stream/SSL-preread support, backs up `nginx.conf`, installs stream and
 HTTP-context includes, adds IPv4/IPv6 UDP 443 `REJECT` rules for fast QUIC
@@ -40,10 +50,11 @@ exist.
 
 ## Local configuration
 
-`/etc/agh-relay-agent/agent.yaml` has exactly four local settings:
+`/etc/agh-relay-agent/agent.yaml` contains only the local credential state,
+control listener, and nginx integration points:
 
 ```yaml
-token: "aghrd_..."
+current_token: "aghrd_..."
 listen: "127.0.0.1:8443"
 nginx:
   include_dir: /etc/nginx/agh-relay
@@ -51,11 +62,22 @@ nginx:
   test_cmd: ["nginx", "-t"]
 ```
 
+During a safe rotation the file temporarily also contains `pending_token`,
+`pending_since`, and `pending_grace_hours`; enrollment uses
+`enrollment_token` plus `enrollment_expires`.  Writes use a `0600` temporary
+file and atomic rename.  Current remains accepted until pending has
+successfully reconnected and been committed.  A failed or read-only write
+leaves current usable.
+
 All listener policy, resolvers, allowlists, domains, timeouts, and limits come
-from the platform.  The bearer token is compared in constant time and is never
-printed; `--print-config` redacts it.  The persistent self-signed control
+from the platform.  Bearer credentials are compared in constant time and are never
+printed; `--print-config` redacts all of them.  The persistent self-signed control
 certificate under `/etc/agh-relay-agent` provides a stable SHA-256 identity for
 platform TOFU pinning.
+
+The installer also installs `/etc/logrotate.d/agh-relay-agent`: access logs
+rotate daily, retain fourteen compressed generations, and nginx reopens them
+after rotation.
 
 Useful diagnostics:
 
